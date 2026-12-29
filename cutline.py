@@ -1,5 +1,6 @@
 """Check named instruction endpoints against a Codex project byte budget."""
 import argparse
+from io import StringIO
 import json
 from pathlib import Path
 import re
@@ -32,30 +33,53 @@ def read_doc(path):
     return raw.decode("utf-8")
 
 
-def chain(root, target):
+def candidates(fallbacks):
+    names = list(NAMES)
+    for name in fallbacks:
+        if (not re.fullmatch(r"[A-Za-z0-9_.-]+", name) or name.endswith(".") or
+                re.fullmatch(r"CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9]", name.split(".")[0].upper())):
+            raise ValueError("expected a portable fallback filename")
+        if Path(name) not in {Path(n) for n in names}:
+            names.append(name)
+    return names
+
+
+def chain(root, target, fallbacks):
     target = Path(target)
     if target.anchor or ".." in target.parts or ":" in str(target):
         raise ValueError("target must be relative to root")
+    names = candidates(fallbacks)
     here = root
     for part in ("", *target.parts):
         here = here / part
         inspect_path(here, directory=True)
-        for name in NAMES:
+        selected = None
+        shadowed = []
+        for name in names:
             path = here / name
+            if selected is not None:
+                try:
+                    info = path.lstat()
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISREG(info.st_mode):
+                    shadowed.append(name)
+                continue
             text = read_doc(path)
             if text is not None:
-                yield path.relative_to(root).as_posix(), text
-                break
+                selected = path.relative_to(root).as_posix(), text
+        if selected is not None:
+            yield selected[0], selected[1], shadowed
 
 
-def audit(root, target, budget, required):
+def audit(root, target, budget, required, fallbacks=()):
     if budget < 0 or not all(re.fullmatch(KEY, name) for name in required):
         raise ValueError("invalid budget or marker")
     docs = []
     hits = {key: [] for key in required}
     remaining = budget
     full = 0
-    for path, text in chain(Path(root), target):
+    for path, text, shadowed in chain(Path(root), target, fallbacks):
         raw = text.encode()
         prefix = raw[:remaining]
         shown = prefix.decode(errors="replace")
@@ -63,18 +87,20 @@ def audit(root, target, budget, required):
         remaining -= used
         cut = len(prefix) < len(raw) and bool(text.strip())
         doc = dict(path=path, size=len(raw), charged=used, truncated=cut)
+        if shadowed:
+            doc["shadowed"] = shadowed
         if cut:
             doc["first_omitted_line"] = prefix.count(b"\n") + 1
             doc["split_utf8"] = bool(raw[len(prefix)] & 0xc0 == 0x80)
         docs.append(doc)
         offset = 0
-        for number, line in enumerate(text.split("\n"), 1):
+        for number, line in enumerate(StringIO(text), 1):
             match = MARK.fullmatch(line.strip())
             if match and match[1] in hits:
                 end = offset + len(line.rstrip().encode())
                 hits[match[1]].append(dict(path=path, line=number, needed=full + end,
                                            visible=end <= used))
-            offset += len(line.encode()) + 1
+            offset += len(line.encode())
         if text.strip():
             full += len(raw)
     checks = {}
@@ -100,6 +126,8 @@ def report(row):
     print(ascii(row["target"]), "full bytes", row["full_bytes"], "budget", row["budget"])
     for doc in row["documents"]:
         print(" ", ascii(doc["path"]), "charged", doc["charged"], "size", doc["size"])
+        for name in doc.get("shadowed", []):
+            print("   shadows", ascii(name))
         if doc["truncated"]:
             print("   cut at line", doc["first_omitted_line"],
                   "(split UTF-8)" if doc["split_utf8"] else "")
@@ -115,6 +143,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("targets", nargs="*", help="directories relative to root (default .)")
     parser.add_argument("--root", default=".", help="explicit project root (default current directory)")
+    parser.add_argument("--fallback", action="append", default=[], metavar="FILE",
+                        help="extra project document name in priority order (repeatable)")
     parser.add_argument("--budget", type=int, default=32768, help="project_doc_max_bytes")
     parser.add_argument("--require", action="append", default=[], metavar="NAME")
     parser.add_argument("--only-required", action="store_true", help="allow unrelated truncation")
@@ -123,10 +153,10 @@ def main(argv=None):
     if args.only_required and not args.require:
         parser.error("--only-required needs --require")
     try:
-        rows = [audit(args.root, target, args.budget, args.require)
+        rows = [audit(args.root, target, args.budget, args.require, args.fallback)
                 for target in args.targets or ["."]]
     except (OSError, ValueError, OverflowError):
-        print("Cannot audit. Check targets, marker names, budget, file types, UTF-8 and size.",
+        print("Cannot audit. Check targets, filenames, marker names, budget, file types, UTF-8 and size.",
               file=sys.stderr)
         return 2
     if args.json:

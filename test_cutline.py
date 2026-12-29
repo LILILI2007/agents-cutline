@@ -107,6 +107,41 @@ class Tests(unittest.TestCase):
         self.assertEqual(self.cli().returncode, 0)
         self.assertEqual(self.cli("--require", "ship").returncode, 1)
 
+    def test_fallback_per_directory(self):
+        self.leaf.rename(self.child / "RULES.md")
+        self.top.rename(self.root / "CLAUDE.md")
+        (self.root / "RULES.md").write_bytes(b"\xff")
+        row = c.audit(self.root, "child", 100, ["ship"], ["CLAUDE.md", "RULES.md"])
+        self.assertEqual([d["path"] for d in row["documents"]], ["CLAUDE.md", "child/RULES.md"])
+        self.assertEqual(row["documents"][0]["shadowed"], ["RULES.md"])
+        self.assertEqual(row["checks"]["ship"]["needed"], 10 + len(self.mark))
+
+    def test_empty_standard_hides_fallback(self):
+        self.top.write_bytes(b"")
+        (self.root / "CLAUDE.md").write_bytes(self.mark)
+        result = self.cli("--fallback", "CLAUDE.md", "--require", "ship", "--json")
+        self.assertEqual(result.returncode, 1)
+        row, = json.loads(result.stdout)
+        self.assertEqual(row["documents"][0]["shadowed"], ["CLAUDE.md"])
+        self.assertEqual(row["checks"]["ship"]["state"], "absent")
+
+    def test_invalid_names(self):
+        for bad in ("", "..", "../secret", "a/b", "C:x", "nul.txt", "con", "a.", "a\\b"):
+            with self.assertRaises(ValueError):
+                c.candidates([bad])
+
+    def test_fallback_priority(self):
+        self.top.unlink()
+        (self.root / "A.md").write_bytes(self.mark)
+        (self.root / "B.md").write_bytes(b"other")
+        for first, second, code in (("A.md", "B.md", 0), ("B.md", "A.md", 1)):
+            result = self.cli("--fallback", first, "--fallback", second, "--require", "ship")
+            self.assertEqual(result.returncode, code)
+            self.assertIn(b"shadows", result.stdout)
+
+    def test_deduplicate(self):
+        self.assertEqual(c.candidates(["AGENTS.md", "A", "A"]), [*c.NAMES, "A"])
+
     def test_default(self):
         self.top.write_bytes(b"x" * 32768)
         self.assertEqual(self.cli().returncode, 0)

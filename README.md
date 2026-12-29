@@ -66,20 +66,43 @@ Reports contain paths and requested names. They omit instruction text.
   Use `--only-required` with at least one requirement to allow other cuts.
 * Exit 2 means invalid arguments, unsupported input or an incomplete scan.
 
+## Explain missing fallback instructions
+
+If you set `project_doc_fallback_filenames = ["CLAUDE.md", "RULES.md"]`
+in Codex, pass the same ordered list explicitly.
+
+```sh
+python /tools/cutline.py --fallback CLAUDE.md --fallback RULES.md --require release src
+```
+
+Check each directory separately. The first existing file wins in order
+AGENTS.override.md, AGENTS.md, CLAUDE.md, RULES.md. An empty AGENTS.md
+can suppress CLAUDE.md in the same directory even though it consumes no
+bytes. In a child with only RULES.md that file still contributes. See
+[Codex #22454](https://github.com/openai/codex/issues/22454).
+
+The selected document lists other regular candidates under `shadowed`
+when present. Only metadata is checked for these files. Shadowing alone
+does not cause a failure. A marker present only in a shadowed document
+counts as absent. Use simple portable filenames with ASCII letters,
+digits, dots, underscores or hyphens. Paths, trailing dots and common
+Windows device names are rejected. The tool never reads Codex config.
+
+
 ## Scope and validation
 
 This simulates one local project using the
 [Codex project loader](https://github.com/openai/codex/blob/main/codex-rs/core/src/agents_md.rs).
 It walks from the specified root to each target. In each directory
 AGENTS.override.md wins over AGENTS.md even if empty. Only the selected
-file is inspected. Whitespace-only prefixes consume no budget. Byte
+file is read. Whitespace-only prefixes consume no budget. Byte
 counts include line endings. Use LF or CRLF and UTF-8 without BOM.
 Selected files must be ordinary files up to 8 MiB. Use trusted stable
 directories. Links and Windows reparse points at inspected entries are
 rejected. No parent traversal in targets.
 
-Set the actual root and budget yourself. Global instructions, custom
-fallback names, nested repository detection, trust settings and
+Set the actual root and budget yourself. Global instructions, automatic
+configuration loading, nested repository detection, trust settings and
 multi-environment sessions are outside this model. A visible endpoint
 does not verify the preceding wording or guarantee model compliance.
 
