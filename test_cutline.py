@@ -1,0 +1,117 @@
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+import cutline as c
+
+
+class Tests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name).resolve()
+        self.child = self.root / "child"
+        self.child.mkdir()
+        self.top = self.root / "AGENTS.md"
+        self.leaf = self.child / "AGENTS.md"
+        self.override = self.root / "AGENTS.override.md"
+        self.top.write_bytes(b"ROOT")
+        self.mark = b"<!-- cutline:ship -->"
+        self.leaf.write_bytes(b"LEAF\r\n" + self.mark + b"\nTAIL")
+
+    def scan(self, budget=32768):
+        return c.audit(self.root, "child", budget, ["ship"])
+
+    def cli(self, *args):
+        return subprocess.run([sys.executable, "-I", c.__file__, *args],
+                              cwd=self.root, capture_output=True)
+
+    def test_exact(self):
+        needed = 10 + len(self.mark)
+        row = self.scan(needed)
+        self.assertEqual(row["checks"]["ship"],
+                         dict(path="child/AGENTS.md", line=2, needed=needed, state="visible"))
+        self.assertTrue(c.failed(row, False))
+        self.assertFalse(c.failed(row, True))
+        self.assertEqual(self.scan(needed-1)["checks"]["ship"]["state"], "cut")
+
+    def test_split(self):
+        self.leaf.write_bytes("龙".encode())
+        for budget in (5, 6):
+            self.assertTrue(self.scan(budget)["documents"][1]["split_utf8"])
+        self.assertFalse(self.scan(4)["documents"][1]["split_utf8"])
+        self.assertFalse(self.scan(7)["documents"][1]["truncated"])
+
+    def test_empty_override(self):
+        for raw in (b"", b" \t\n"):
+            self.override.write_bytes(raw)
+            row = self.scan()
+            self.assertEqual(row["documents"][0]["path"], self.override.name)
+            self.assertEqual(row["full_bytes"], len(self.leaf.read_bytes()))
+
+    def test_shadow(self):
+        self.top.write_bytes(self.mark)
+        self.override.write_bytes(b"override")
+        self.leaf.unlink()
+        self.assertEqual(self.scan()["checks"]["ship"]["state"], "absent")
+
+    def test_duplicate_even_beyond_limit(self):
+        self.top.write_bytes(self.mark)
+        self.assertEqual(self.scan(len(self.mark))["checks"]["ship"]["state"], "ambiguous")
+
+    def test_zero(self):
+        row = self.scan(0)
+        self.assertEqual(row["checks"]["ship"]["state"], "cut")
+        self.assertTrue(all(d["charged"] == 0 for d in row["documents"]))
+
+    def test_standalone(self):
+        self.top.write_bytes(b"example " + self.mark)
+        self.leaf.write_bytes(b"  " + self.mark + b" \r\n")
+        self.assertEqual(self.scan()["checks"]["ship"]["state"], "visible")
+
+    def test_huge(self):
+        self.leaf.write_bytes(b"x" * (c.LIMIT + 1))
+        with self.assertRaises(ValueError):
+            self.scan()
+
+    def test_bad_input(self):
+        for flags in (("..",), ("missing",), (str(self.root),), ("--only-required",),
+                      ("--budget", "-1"), ("--require", "a/b")):
+            self.assertEqual(self.cli(*flags).returncode, 2)
+
+    def test_invalid_utf8(self):
+        self.top.write_bytes(b"\xff")
+        self.assertEqual(self.cli().returncode, 2)
+
+    def test_directory(self):
+        self.override.mkdir()
+        self.assertEqual(self.cli().returncode, 2)
+
+    def test_matrix(self):
+        result = self.cli(".", "child", "--require", "ship", "--json")
+        self.assertEqual(result.returncode, 1)
+        self.assertNotIn(b"LEAF", result.stdout)
+        self.assertEqual([row["checks"]["ship"]["state"] for row in json.loads(result.stdout)],
+                         ["absent", "visible"])
+
+    def test_only_required(self):
+        flags = ("child", "--budget", str(10+len(self.mark)), "--require", "ship")
+        self.assertEqual(self.cli(*flags).returncode, 1)
+        self.assertEqual(self.cli(*flags, "--only-required").returncode, 0)
+
+    def test_no_docs(self):
+        self.top.unlink()
+        self.assertEqual(self.cli().returncode, 0)
+        self.assertEqual(self.cli("--require", "ship").returncode, 1)
+
+    def test_default(self):
+        self.top.write_bytes(b"x" * 32768)
+        self.assertEqual(self.cli().returncode, 0)
+        self.assertEqual(self.cli("child").returncode, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
