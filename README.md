@@ -66,6 +66,42 @@ Reports contain paths and requested names. They omit instruction text.
   Use `--only-required` with at least one requirement to allow other cuts.
 * Exit 2 means invalid arguments, unsupported input or an incomplete scan.
 
+## Compare the projected text with CLI input
+
+A marker can survive even if an earlier rule changes. To check the
+whole projected text, run this from the target directory in a trusted
+repository with a compatible Codex CLI. This example uses a shell
+that pipes bytes unchanged.
+
+```sh
+codex debug prompt-input | python /tools/cutline.py --root /work/repo src --prompt-input - --json
+```
+
+Here the current directory must be `/work/repo/src`. Match your budget,
+root and fallback settings. A local JSON file can replace `-`. Treat
+the capture as sensitive. Keep it out of public logs and Git. The
+checker reads up to 32 MiB of UTF-8 JSON and omits the captured text
+from reports. It never invokes Codex itself.
+
+* `prompt.state` is `match` when the projected nonblank prefixes joined
+  by two LF characters match the project text exactly, including line
+  endings. Normal truncation and marker checks still apply.
+* `different` reports `first_line` in the joined text, starting at 1.
+  `absent` means no recognized user instruction block. Either causes
+  exit 1 even with `--only-required`.
+* Use one target with nonempty projected text. Invalid JSON, duplicate
+  instruction blocks, a different directory and ambiguous project
+  delimiters can cause exit 2.
+
+This supports the user instruction wrapper seen in the CLI versions
+below. It treats the text after a blank-line-delimited
+`--- project-doc ---` as project text. Without that separator the
+entire body is compared, so a global-only block can look like project
+text. Avoid that reserved separator in documents. The comparison checks
+the supplied CLI capture. It cannot verify a desktop session, establish
+which file supplied identical text or predict whether a model follows
+or recalls a rule. See [Codex #71285](https://github.com/openai/codex/issues/71285).
+
 ## Explain missing fallback instructions
 
 If you set `project_doc_fallback_filenames = ["CLAUDE.md", "RULES.md"]`

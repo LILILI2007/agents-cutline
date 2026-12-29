@@ -11,6 +11,7 @@ NAMES = ("AGENTS.override.md", "AGENTS.md")
 KEY = r"[A-Za-z0-9_-]+"
 MARK = re.compile(r"<!-- cutline:(" + KEY + r") -->")
 LIMIT = 8 * 1024 * 1024
+PROJECT_SEPARATOR = "\n\n--- project-doc ---\n\n"
 
 
 def inspect_path(path, directory=False):
@@ -94,12 +95,77 @@ def chain(root, directories, fallbacks):
             yield selected[0], selected[1], shadowed
 
 
-def audit(root, target, budget, required, fallbacks=(), markers=()):
+def unique_fields(items):
+    obj = dict(items)
+    if len(obj) != len(items):
+        raise ValueError("duplicate key")
+    return obj
+
+
+def prompt_project(source, directory):
+    limit = 32 * 1024 * 1024
+    if source == "-":
+        data = sys.stdin.buffer.read(limit + 1)
+    else:
+        inspect_path(Path(source))
+        with open(source, "rb") as stream:
+            data = stream.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("prompt too large")
+    messages = json.loads(data.decode("utf-8-sig"), object_pairs_hook=unique_fields)
+    if not isinstance(messages, list) or not messages:
+        raise ValueError("expected prompt messages")
+    header = "# AGENTS.md instructions for "
+    bodies = []
+    for msg in messages:
+        if not isinstance(msg, dict) or not isinstance(msg.get("type"), str):
+            raise ValueError("invalid item")
+        if msg["type"] != "message" or msg.get("role") != "user":
+            continue
+        if not isinstance(msg.get("content"), list):
+            raise ValueError("invalid content")
+        for block in msg["content"]:
+            if not isinstance(block, dict):
+                raise ValueError("invalid block")
+            if block.get("type") != "input_text":
+                continue
+            text = block.get("text")
+            if not isinstance(text, str):
+                raise ValueError("invalid text")
+            if not text.startswith(header):
+                continue
+            path, opening, body = text[len(header):].partition("\n\n<INSTRUCTIONS>\n")
+            end = "\n</INSTRUCTIONS>"
+            if not opening or not body.endswith(end) or Path(path) != directory:
+                raise ValueError("wrong directory or format")
+            body = body[:-len(end)]
+            if body.count(PROJECT_SEPARATOR) > 1:
+                raise ValueError("ambiguous separator")
+            bodies.append(body.split(PROJECT_SEPARATOR)[-1])
+    if len(bodies) > 1:
+        raise ValueError("ambiguous instructions")
+    return bodies[0] if bodies else None
+
+
+def compare_prompt(expected, actual):
+    if not expected or PROJECT_SEPARATOR in expected:
+        raise ValueError("empty or ambiguous project text")
+    if actual is None:
+        return dict(state="absent")
+    if expected == actual:
+        return dict(state="match")
+    offset = next((i for i, pair in enumerate(zip(expected, actual)) if pair[0] != pair[1]),
+                  min(len(expected), len(actual)))
+    return dict(state="different", first_line=expected.count("\n", 0, offset) + 1)
+
+
+def audit(root, target, budget, required, fallbacks=(), markers=(), prompt=None):
     if budget < 0 or not all(re.fullmatch(KEY, name) for name in required):
         raise ValueError("invalid budget or marker")
     docs = []
     hits = {key: [] for key in required}
     remaining = budget
+    projected = []
     full = 0
     root = Path(root)
     directories = list(ancestors(root, target))
@@ -110,6 +176,8 @@ def audit(root, target, budget, required, fallbacks=(), markers=()):
         shown = prefix.decode(errors="replace")
         used = len(prefix) if shown.strip() else 0
         remaining -= used
+        if used and prompt is not None:
+            projected.append(shown)
         cut = len(prefix) < len(raw) and bool(text.strip())
         doc = dict(path=path, size=len(raw), charged=used, truncated=cut)
         if shadowed:
@@ -139,6 +207,9 @@ def audit(root, target, budget, required, fallbacks=(), markers=()):
             checks[name] = dict(state="visible" if hit.pop("visible") else "cut", **hit)
     row = dict(target=Path(target).as_posix(), budget=budget, full_bytes=full,
                documents=docs, checks=checks)
+    if prompt is not None:
+        actual = prompt_project(prompt, directories[-1].resolve())
+        row["prompt"] = compare_prompt("\n\n".join(projected), actual)
     if markers:
         row.update(effective_root=directories[start].relative_to(root).as_posix(),
                    root_marker=marker)
@@ -146,6 +217,8 @@ def audit(root, target, budget, required, fallbacks=(), markers=()):
 
 
 def failed(row, only_required):
+    if "prompt" in row and row["prompt"]["state"] != "match":
+        return True
     if any(item["state"] != "visible" for item in row["checks"].values()):
         return True
     return not only_required and any(doc["truncated"] for doc in row["documents"])
@@ -153,6 +226,11 @@ def failed(row, only_required):
 
 def report(row):
     print(ascii(row["target"]), "full bytes", row["full_bytes"], "budget", row["budget"])
+    if "prompt" in row:
+        result = row["prompt"]
+        print("  prompt", result["state"])
+        if "first_line" in result:
+            print("  first differing project line", result["first_line"])
     if "effective_root" in row:
         print("  effective root", ascii(row["effective_root"]), "marker", ascii(row["root_marker"]))
     for doc in row["documents"]:
@@ -181,14 +259,20 @@ def main(argv=None):
     parser.add_argument("--budget", type=int, default=32768, help="project_doc_max_bytes")
     parser.add_argument("--require", action="append", default=[], metavar="NAME")
     parser.add_argument("--only-required", action="store_true", help="allow unrelated truncation")
+    parser.add_argument("--prompt-input", help="compare one target to Codex debug JSON, - for stdin")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
     if args.only_required and not args.require:
         parser.error("--only-required needs --require")
+    if args.prompt_input is not None and len(args.targets) > 1:
+        parser.error("--prompt-input supports one target")
     try:
-        rows = [audit(args.root, target, args.budget, args.require, args.fallback, args.root_marker)
+        rows = [audit(args.root, target, args.budget, args.require, args.fallback, args.root_marker,
+                      args.prompt_input)
                 for target in args.targets or ["."]]
-    except (OSError, ValueError, OverflowError):
+    except (OSError, ValueError, OverflowError, RecursionError):
+        if args.prompt_input is not None:
+            print("Check prompt JSON, matching working directory and nonempty project text.", file=sys.stderr)
         print("Cannot audit. Check targets, filenames, marker names, budget, file types, UTF-8 and size.",
               file=sys.stderr)
         return 2

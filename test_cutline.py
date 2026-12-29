@@ -29,6 +29,59 @@ class Tests(unittest.TestCase):
         return subprocess.run([sys.executable, "-I", c.__file__, *args],
                               cwd=self.root, capture_output=True)
 
+    def message(self, body, role="user"):
+        text = f"# AGENTS.md instructions for {self.child}\n\n<INSTRUCTIONS>\n{body}\n</INSTRUCTIONS>"
+        return dict(type="message", role=role, content=[dict(type="input_text", text=text)])
+
+    def prompt(self, messages, *args):
+        path = self.root / "prompt.json"
+        path.write_bytes(json.dumps(messages).encode("utf-8-sig"))
+        return self.cli("child", "--prompt-input", path, *args)
+
+    def test_global_and_project(self):
+        body = "private\n\n--- project-doc ---\n\nROOT\n\n" + self.leaf.read_bytes().decode()
+        result = self.prompt([self.message(body)], "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)[0]["prompt"], {"state": "match"})
+        self.assertNotIn(b"private", result.stdout)
+
+    def test_middle_edit_with_visible_marker(self):
+        body = "ROOT\n\nprivate\r\n" + self.mark.decode() + "\nTAIL"
+        result = self.prompt([self.message(body)], "--json", "--only-required", "--require", "ship")
+        self.assertEqual(result.returncode, 1)
+        row, = json.loads(result.stdout)
+        self.assertEqual(row["prompt"], dict(state="different", first_line=3))
+        self.assertEqual(row["checks"]["ship"]["state"], "visible")
+        self.assertNotIn(b"private", result.stdout + result.stderr)
+
+    def test_missing_user_instructions(self):
+        result = self.prompt([self.message("ROOT", "developer")])
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(b"prompt absent", result.stdout)
+
+    def test_prompt_ambiguity(self):
+        msg = self.message("private")
+        for data in ([msg, msg], {}, [], [None], [dict(type="message", role="user")]):
+            result = self.prompt(data)
+            self.assertEqual(result.returncode, 2)
+            self.assertFalse(result.stdout)
+            self.assertNotIn(b"private", result.stderr)
+        self.assertEqual(self.prompt([msg], ".").returncode, 2)
+        self.assertEqual(self.prompt([msg], "--budget", "0").returncode, 2)
+        self.assertEqual(self.cli("--prompt-input", "prompt.json").returncode, 2)
+
+    def test_prompt_truncation(self):
+        result = self.prompt([self.message("ROOT")], "--budget", "4")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(b"prompt match", result.stdout)
+
+    def test_prompt_invalid_json(self):
+        for raw in (b"private", b'[{"type":"private","type":"message"}]', b"\xff"):
+            (self.root / "prompt.json").write_bytes(raw)
+            result = self.cli("--prompt-input", "prompt.json")
+            self.assertEqual(result.returncode, 2)
+            self.assertNotIn(b"private", result.stdout + result.stderr)
+
     def test_submodule_boundary(self):
         (self.root / ".gitmodules").touch()
         (self.child / ".git").write_bytes(b"gitdir: ../private")
