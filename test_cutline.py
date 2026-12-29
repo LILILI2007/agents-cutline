@@ -29,6 +29,42 @@ class Tests(unittest.TestCase):
         return subprocess.run([sys.executable, "-I", c.__file__, *args],
                               cwd=self.root, capture_output=True)
 
+    def test_submodule_boundary(self):
+        (self.root / ".gitmodules").touch()
+        (self.child / ".git").write_bytes(b"gitdir: ../private")
+        self.top.write_bytes(b"<!-- cutline:outer -->")
+        args = ("child", "--json", "--require", "outer", "--root-marker", ".gitmodules")
+        outer = self.cli(*args)
+        self.assertEqual(outer.returncode, 0)
+        self.assertEqual(json.loads(outer.stdout)[0]["effective_root"], ".")
+        inner = self.cli(*args, "--root-marker", ".git")
+        self.assertEqual(inner.returncode, 1)
+        row, = json.loads(inner.stdout)
+        self.assertEqual((row["effective_root"], row["root_marker"]), ("child", ".git"))
+        self.assertEqual(row["checks"]["outer"]["state"], "absent")
+        self.assertEqual(row["full_bytes"], len(self.leaf.read_bytes()))
+
+    def test_no_marker_uses_target(self):
+        row = c.audit(self.root, "child", 100, [], markers=[".missing"])
+        self.assertIsNone(row["root_marker"])
+        self.assertEqual(row["effective_root"], "child")
+        self.assertEqual(row["documents"][0]["path"], "child/AGENTS.md")
+
+    def test_directory_marker_and_targets(self):
+        (self.root / ".git").mkdir()
+        (self.child / "local").mkdir()
+        proc = self.cli(".", "child", "--root-marker", ".git", "--root-marker", "local", "--json")
+        self.assertEqual([r["effective_root"] for r in json.loads(proc.stdout)], [".", "child"])
+
+    def test_outside_boundary_not_read(self):
+        self.top.write_bytes(b"\xff")
+        (self.child / ".git").mkdir()
+        self.assertEqual(self.cli("child", "--root-marker", ".git").returncode, 0)
+
+    def test_invalid_root_marker(self):
+        for marker in ("../bad", "a/b", "NUL", "."):
+            self.assertEqual(self.cli("--root-marker", marker).returncode, 2)
+
     def test_exact(self):
         needed = 10 + len(self.mark)
         row = self.scan(needed)

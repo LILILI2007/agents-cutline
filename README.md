@@ -89,11 +89,43 @@ digits, dots, underscores or hyphens. Paths, trailing dots and common
 Windows device names are rejected. The tool never reads Codex config.
 
 
+## Check nested projects and submodules
+
+Starting inside a Git submodule can exclude the parent AGENTS.md.
+See [Codex #30789](https://github.com/openai/codex/issues/30789).
+To model the usual Git boundary from the superproject directory, run
+
+```sh
+python cutline.py sub/nested --root-marker .git --require release --json
+```
+
+If sub/.git is a file and the release marker exists only in the
+outer AGENTS.md, the check reports effective_root as sub and release
+as absent. To simulate a different project_root_markers configuration,
+supply its full list, one --root-marker per name. For example, compare
+
+```sh
+python cutline.py sub/nested --root-marker .gitmodules
+python cutline.py sub/nested --root-marker .gitmodules --root-marker .git
+```
+
+The closest directory containing any named file or directory wins,
+even when its matching name comes last. With no match in the search
+range, the target itself becomes the effective root and root_marker
+is null. The tool never looks above --root. Supply an outer directory
+that includes all relevant boundaries. Use portable filenames as for
+--fallback. Markers are checked by existence without reading contents.
+
+Documents above the effective root are excluded before byte counting.
+Reported paths stay relative to --root. Omitting all --root-marker
+options keeps the original fixed-root behavior. No config is changed.
+Review which instructions you trust before widening project discovery.
+
 ## Scope and validation
 
 This simulates one local project using the
 [Codex project loader](https://github.com/openai/codex/blob/main/codex-rs/core/src/agents_md.rs).
-It walks from the specified root to each target. In each directory
+It walks from the effective root to each target. In each directory
 AGENTS.override.md wins over AGENTS.md even if empty. Only the selected
 file is read. Whitespace-only prefixes consume no budget. Byte
 counts include line endings. Use LF or CRLF and UTF-8 without BOM.
@@ -102,7 +134,7 @@ directories. Links and Windows reparse points at inspected entries are
 rejected. No parent traversal in targets.
 
 Set the actual root and budget yourself. Global instructions, automatic
-configuration loading, nested repository detection, trust settings and
+configuration loading, automatic repository validation, trust settings and
 multi-environment sessions are outside this model. A visible endpoint
 does not verify the preceding wording or guarantee model compliance.
 

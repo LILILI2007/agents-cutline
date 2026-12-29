@@ -33,26 +33,48 @@ def read_doc(path):
     return raw.decode("utf-8")
 
 
-def candidates(fallbacks):
-    names = list(NAMES)
+def candidates(fallbacks, defaults=NAMES):
+    names = list(defaults)
     for name in fallbacks:
         if (not re.fullmatch(r"[A-Za-z0-9_.-]+", name) or name.endswith(".") or
                 re.fullmatch(r"CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9]", name.split(".")[0].upper())):
-            raise ValueError("expected a portable fallback filename")
+            raise ValueError("expected a portable filename")
         if Path(name) not in {Path(n) for n in names}:
             names.append(name)
     return names
 
 
-def chain(root, target, fallbacks):
+def ancestors(root, target):
     target = Path(target)
     if target.anchor or ".." in target.parts or ":" in str(target):
         raise ValueError("target must be relative to root")
-    names = candidates(fallbacks)
     here = root
     for part in ("", *target.parts):
         here = here / part
         inspect_path(here, directory=True)
+        yield here
+
+
+def discovery(directories, markers):
+    if not markers:
+        return 0, None
+    names = candidates(markers, ())
+    for index in reversed(range(len(directories))):
+        for name in names:
+            try:
+                info = (directories[index] / name).lstat()
+            except FileNotFoundError:
+                continue
+            if (not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)) or
+                    getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                raise ValueError("expected ordinary marker file or directory")
+            return index, name
+    return len(directories) - 1, None
+
+
+def chain(root, directories, fallbacks):
+    names = candidates(fallbacks)
+    for here in directories:
         selected = None
         shadowed = []
         for name in names:
@@ -72,14 +94,17 @@ def chain(root, target, fallbacks):
             yield selected[0], selected[1], shadowed
 
 
-def audit(root, target, budget, required, fallbacks=()):
+def audit(root, target, budget, required, fallbacks=(), markers=()):
     if budget < 0 or not all(re.fullmatch(KEY, name) for name in required):
         raise ValueError("invalid budget or marker")
     docs = []
     hits = {key: [] for key in required}
     remaining = budget
     full = 0
-    for path, text, shadowed in chain(Path(root), target, fallbacks):
+    root = Path(root)
+    directories = list(ancestors(root, target))
+    start, marker = discovery(directories, markers)
+    for path, text, shadowed in chain(root, directories[start:], fallbacks):
         raw = text.encode()
         prefix = raw[:remaining]
         shown = prefix.decode(errors="replace")
@@ -112,8 +137,12 @@ def audit(root, target, budget, required, fallbacks=()):
         else:
             hit = matches[0]
             checks[name] = dict(state="visible" if hit.pop("visible") else "cut", **hit)
-    return dict(target=Path(target).as_posix(), budget=budget, full_bytes=full,
-                documents=docs, checks=checks)
+    row = dict(target=Path(target).as_posix(), budget=budget, full_bytes=full,
+               documents=docs, checks=checks)
+    if markers:
+        row.update(effective_root=directories[start].relative_to(root).as_posix(),
+                   root_marker=marker)
+    return row
 
 
 def failed(row, only_required):
@@ -124,6 +153,8 @@ def failed(row, only_required):
 
 def report(row):
     print(ascii(row["target"]), "full bytes", row["full_bytes"], "budget", row["budget"])
+    if "effective_root" in row:
+        print("  effective root", ascii(row["effective_root"]), "marker", ascii(row["root_marker"]))
     for doc in row["documents"]:
         print(" ", ascii(doc["path"]), "charged", doc["charged"], "size", doc["size"])
         for name in doc.get("shadowed", []):
@@ -143,6 +174,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("targets", nargs="*", help="directories relative to root (default .)")
     parser.add_argument("--root", default=".", help="explicit project root (default current directory)")
+    parser.add_argument("--root-marker", action="append", default=[], metavar="NAME",
+                        help="use nearest ancestor with any given marker, or target if none (repeatable)")
     parser.add_argument("--fallback", action="append", default=[], metavar="FILE",
                         help="extra project document name in priority order (repeatable)")
     parser.add_argument("--budget", type=int, default=32768, help="project_doc_max_bytes")
@@ -153,7 +186,7 @@ def main(argv=None):
     if args.only_required and not args.require:
         parser.error("--only-required needs --require")
     try:
-        rows = [audit(args.root, target, args.budget, args.require, args.fallback)
+        rows = [audit(args.root, target, args.budget, args.require, args.fallback, args.root_marker)
                 for target in args.targets or ["."]]
     except (OSError, ValueError, OverflowError):
         print("Cannot audit. Check targets, filenames, marker names, budget, file types, UTF-8 and size.",
