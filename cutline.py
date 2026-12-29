@@ -159,11 +159,22 @@ def compare_prompt(expected, actual):
     return dict(state="different", first_line=expected.count("\n", 0, offset) + 1)
 
 
-def audit(root, target, budget, required, fallbacks=(), markers=(), prompt=None):
-    if budget < 0 or not all(re.fullmatch(KEY, name) for name in required):
+def summarize(matches):
+    if not matches:
+        return dict(state="absent")
+    elif len(matches) > 1:
+        return dict(state="ambiguous", count=len(matches))
+    else:
+        hit = matches[0].copy()
+        return dict(state="visible" if hit.pop("visible") else "cut", **hit)
+
+
+def audit(root, target, budget, required, fallbacks=(), markers=(), prompt=None, local=()):
+    required, local = tuple(required), tuple(local)
+    hits = {key: [] for key in (*required, *local)}
+    if budget < 0 or not all(re.fullmatch(KEY, name) for name in hits):
         raise ValueError("invalid budget or marker")
     docs = []
-    hits = {key: [] for key in required}
     remaining = budget
     projected = []
     full = 0
@@ -196,17 +207,14 @@ def audit(root, target, budget, required, fallbacks=(), markers=(), prompt=None)
             offset += len(line.encode())
         if text.strip():
             full += len(raw)
-    checks = {}
-    for name, matches in hits.items():
-        if not matches:
-            checks[name] = dict(state="absent")
-        elif len(matches) > 1:
-            checks[name] = dict(state="ambiguous", count=len(matches))
-        else:
-            hit = matches[0]
-            checks[name] = dict(state="visible" if hit.pop("visible") else "cut", **hit)
+    checks = {key: summarize(hits[key]) for key in required}
     row = dict(target=Path(target).as_posix(), budget=budget, full_bytes=full,
                documents=docs, checks=checks)
+    if local:
+        row["local_checks"] = {
+            key: summarize([hit for hit in hits[key] if Path(hit["path"]).parent == Path(target)])
+            for key in local
+        }
     if prompt is not None:
         actual = prompt_project(prompt, directories[-1].resolve())
         row["prompt"] = compare_prompt("\n\n".join(projected), actual)
@@ -219,8 +227,9 @@ def audit(root, target, budget, required, fallbacks=(), markers=(), prompt=None)
 def failed(row, only_required):
     if "prompt" in row and row["prompt"]["state"] != "match":
         return True
-    if any(item["state"] != "visible" for item in row["checks"].values()):
-        return True
+    for group in ("checks", "local_checks"):
+        if any(item["state"] != "visible" for item in row.get(group, {}).values()):
+            return True
     return not only_required and any(doc["truncated"] for doc in row["documents"])
 
 
@@ -240,7 +249,14 @@ def report(row):
         if doc["truncated"]:
             print("   cut at line", doc["first_omitted_line"],
                   "(split UTF-8)" if doc["split_utf8"] else "")
-    for name, item in row["checks"].items():
+    report_checks(row["checks"])
+    if "local_checks" in row:
+        print("  Local requirements")
+        report_checks(row["local_checks"])
+
+
+def report_checks(checks):
+    for name, item in checks.items():
         print(" ", name, item["state"], end="")
         if "needed" in item:
             print(" ", ascii(item["path"]), "line", item["line"], "needs", item["needed"])
@@ -258,17 +274,19 @@ def main(argv=None):
                         help="extra project document name in priority order (repeatable)")
     parser.add_argument("--budget", type=int, default=32768, help="project_doc_max_bytes")
     parser.add_argument("--require", action="append", default=[], metavar="NAME")
+    parser.add_argument("--require-local", action="append", default=[], metavar="NAME",
+                        help="require a marker in each target directory itself (repeatable)")
     parser.add_argument("--only-required", action="store_true", help="allow unrelated truncation")
     parser.add_argument("--prompt-input", help="compare one target to Codex debug JSON, - for stdin")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
-    if args.only_required and not args.require:
-        parser.error("--only-required needs --require")
+    if args.only_required and not (args.require or args.require_local):
+        parser.error("--only-required needs --require or --require-local")
     if args.prompt_input is not None and len(args.targets) > 1:
         parser.error("--prompt-input supports one target")
     try:
         rows = [audit(args.root, target, args.budget, args.require, args.fallback, args.root_marker,
-                      args.prompt_input)
+                      args.prompt_input, args.require_local)
                 for target in args.targets or ["."]]
     except (OSError, ValueError, OverflowError, RecursionError):
         if args.prompt_input is not None:

@@ -66,6 +66,30 @@ Reports contain paths and requested names. They omit instruction text.
   Use `--only-required` with at least one requirement to allow other cuts.
 * Exit 2 means invalid arguments, unsupported input or an incomplete scan.
 
+## Require a rule in each package
+
+When several packages share a marker name, a root marker alone can
+pass a chain check even if a package has lost its own instructions.
+For [nested instructions](https://github.com/openai/codex/issues/12115),
+place `<!-- cutline:package-tests -->` after the test instructions in
+each package and `<!-- cutline:release -->` in the repository root.
+
+```sh
+python /tools/cutline.py packages/api packages/web --require release --require-local package-tests --json
+```
+
+Each target needs exactly one local marker in its selected document.
+A parent marker with that name neither counts nor creates ambiguity.
+Parent documents still consume the shared budget. If an override hides
+the package file, only the override can satisfy the local check.
+If the target is the root, its selected document is local.
+
+Repeat `--require-local` for more markers. JSON reports these results
+under `local_checks` alongside chain-wide `checks`. Both groups must
+pass even with `--only-required`. This checks which text fits when
+starting in each directory. It cannot establish whether an agent
+loads new instructions when it later changes directories.
+
 ## Compare the projected text with CLI input
 
 A marker can survive even if an earlier rule changes. To check the

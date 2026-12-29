@@ -29,6 +29,49 @@ class Tests(unittest.TestCase):
         return subprocess.run([sys.executable, "-I", c.__file__, *args],
                               cwd=self.root, capture_output=True)
 
+    def test_local_parent_only(self):
+        self.top.write_bytes(self.mark)
+        self.leaf.unlink()
+        result = self.cli(".", "child", "--require-local", "ship", "--require", "ship", "--json")
+        self.assertEqual(result.returncode, 1)
+        root, child = json.loads(result.stdout)
+        self.assertEqual(root["local_checks"]["ship"]["state"], "visible")
+        self.assertEqual(child["local_checks"]["ship"]["state"], "absent")
+        self.assertEqual(child["checks"]["ship"]["state"], "visible")
+
+    def test_local_shared_name(self):
+        self.top.write_bytes(self.mark)
+        result = self.cli("child", "--require-local", "ship", "--json")
+        self.assertEqual(result.returncode, 0)
+        row, = json.loads(result.stdout)
+        self.assertEqual(row["local_checks"]["ship"]["path"], "child/AGENTS.md")
+        self.assertEqual(row["checks"], {})
+        self.assertEqual(self.cli("child", "--require", "ship").returncode, 1)
+
+    def test_local_budget(self):
+        end = 4 + len(b"LEAF\r\n") + len(self.mark)
+        for budget, status in [(end - 1, 1), (end, 0)]:
+            result = self.cli("child", "--require-local", "ship", "--budget", str(budget),
+                              "--only-required")
+            self.assertEqual(result.returncode, status)
+            self.assertIn(f"needs {end}".encode(), result.stdout)
+
+    def test_local_fallback_shadowed(self):
+        self.leaf.rename(self.child / "RULES.md")
+        args = ("child", "--require-local", "ship", "--fallback", "RULES.md")
+        self.assertEqual(self.cli(*args).returncode, 0)
+        self.leaf.touch()
+        self.assertEqual(self.cli(*args).returncode, 1)
+
+    def test_local_duplicate(self):
+        self.leaf.write_bytes(self.mark + b"\n" + self.mark)
+        result = self.cli("child", "--require-local", "ship")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(b"ambiguous", result.stdout)
+
+    def test_local_invalid(self):
+        self.assertEqual(self.cli("--require-local", "bad name").returncode, 2)
+
     def message(self, body, role="user"):
         text = f"# AGENTS.md instructions for {self.child}\n\n<INSTRUCTIONS>\n{body}\n</INSTRUCTIONS>"
         return dict(type="message", role=role, content=[dict(type="input_text", text=text)])
