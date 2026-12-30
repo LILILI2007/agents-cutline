@@ -141,10 +141,11 @@ def prompt_project(source, directory):
             body = body[:-len(end)]
             if body.count(PROJECT_SEPARATOR) > 1:
                 raise ValueError("ambiguous separator")
-            bodies.append(body.split(PROJECT_SEPARATOR)[-1])
+            shared, _, project = body.rpartition(PROJECT_SEPARATOR)
+            bodies.append((shared, project))
     if len(bodies) > 1:
         raise ValueError("ambiguous instructions")
-    return bodies[0] if bodies else None
+    return bodies[0] if bodies else ("", None)
 
 
 def compare_prompt(expected, actual):
@@ -169,7 +170,8 @@ def summarize(matches):
         return dict(state="visible" if hit.pop("visible") else "cut", **hit)
 
 
-def audit(root, target, budget, required, fallbacks=(), markers=(), prompt=None, local=()):
+def audit(root, target, budget, required, fallbacks=(), markers=(), prompt=None, local=(),
+          reject_global_copy=False):
     required, local = tuple(required), tuple(local)
     hits = {key: [] for key in (*required, *local)}
     if budget < 0 or not all(re.fullmatch(KEY, name) for name in hits):
@@ -216,8 +218,14 @@ def audit(root, target, budget, required, fallbacks=(), markers=(), prompt=None,
             for key in local
         }
     if prompt is not None:
-        actual = prompt_project(prompt, directories[-1].resolve())
+        shared, actual = prompt_project(prompt, directories[-1].resolve())
         row["prompt"] = compare_prompt("\n\n".join(projected), actual)
+        if reject_global_copy and row["prompt"]["state"] == "match":
+            visible = (doc for doc in docs if doc["charged"])
+            shared = shared.strip()
+            row["prompt"]["global_copies"] = [
+                doc["path"] for doc, part in zip(visible, projected)
+                if shared and not doc["truncated"] and part.strip() == shared]
     if markers:
         row.update(effective_root=directories[start].relative_to(root).as_posix(),
                    root_marker=marker)
@@ -225,6 +233,8 @@ def audit(root, target, budget, required, fallbacks=(), markers=(), prompt=None,
 
 
 def failed(row, only_required):
+    if row.get("prompt", {}).get("global_copies"):
+        return True
     if "prompt" in row and row["prompt"]["state"] != "match":
         return True
     for group in ("checks", "local_checks"):
@@ -238,6 +248,8 @@ def report(row):
     if "prompt" in row:
         result = row["prompt"]
         print("  prompt", result["state"])
+        for path in result.get("global_copies", []):
+            print("  global text repeated in", ascii(path))
         if "first_line" in result:
             print("  first differing project line", result["first_line"])
     if "effective_root" in row:
@@ -278,15 +290,19 @@ def main(argv=None):
                         help="require a marker in each target directory itself (repeatable)")
     parser.add_argument("--only-required", action="store_true", help="allow unrelated truncation")
     parser.add_argument("--prompt-input", help="compare one target to Codex debug JSON, - for stdin")
+    parser.add_argument("--reject-global-copy", action="store_true",
+                        help="fail on complete project documents repeating the global block")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
     if args.only_required and not (args.require or args.require_local):
         parser.error("--only-required needs --require or --require-local")
     if args.prompt_input is not None and len(args.targets) > 1:
         parser.error("--prompt-input supports one target")
+    if args.reject_global_copy and args.prompt_input is None:
+        parser.error("--reject-global-copy needs --prompt-input")
     try:
         rows = [audit(args.root, target, args.budget, args.require, args.fallback, args.root_marker,
-                      args.prompt_input, args.require_local)
+                      args.prompt_input, args.require_local, args.reject_global_copy)
                 for target in args.targets or ["."]]
     except (OSError, ValueError, OverflowError, RecursionError):
         if args.prompt_input is not None:

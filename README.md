@@ -126,6 +126,28 @@ the supplied CLI capture. It cannot verify a desktop session, establish
 which file supplied identical text or predict whether a model follows
 or recalls a rule. See [Codex #71285](https://github.com/openai/codex/issues/71285).
 
+### Detect repeated global instructions
+
+When the Codex home directory is also the project root, a single
+AGENTS.md can appear on both sides of the project separator. We reproduced
+[this report](https://github.com/openai/codex/issues/34193) in isolated
+directories with the two CLI versions listed below.
+
+```sh
+codex debug prompt-input | python /tools/cutline.py --root . --prompt-input - --reject-global-copy --json
+```
+
+Run this example at the project root. After an exact project match,
+`prompt.global_copies` lists complete, visible project documents whose
+text equals the entire nonblank global block after trimming surrounding
+whitespace. A nonempty list causes exit 1 even with `--only-required`.
+Review whether both scopes need identical rules before changing files.
+This does not identify the global file or modify either scope.
+
+An empty list also occurs when there is no separator. Truncated prefixes,
+partial overlap and differences in internal line endings do not count.
+If the project comparison fails, the list is omitted.
+
 ## Explain missing fallback instructions
 
 If you set `project_doc_fallback_filenames = ["CLAUDE.md", "RULES.md"]`

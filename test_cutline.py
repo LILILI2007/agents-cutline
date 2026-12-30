@@ -88,6 +88,42 @@ class Tests(unittest.TestCase):
         self.assertEqual(json.loads(result.stdout)[0]["prompt"], {"state": "match"})
         self.assertNotIn(b"private", result.stdout)
 
+    def test_global_copy(self):
+        self.top.write_bytes(b"  private\r\n")
+        body = "private" + c.PROJECT_SEPARATOR + "  private\r\n\n\n" + self.leaf.read_bytes().decode()
+        messages = [self.message(body)]
+        self.assertEqual(self.prompt(messages).returncode, 0)
+        result = self.prompt(messages, "--reject-global-copy", "--json",
+                             "--require", "ship", "--only-required")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(json.loads(result.stdout)[0]["prompt"],
+                         dict(state="match", global_copies=["AGENTS.md"]))
+        self.assertNotIn(b"private", result.stdout)
+
+    def test_global_copy_skips_blank(self):
+        self.top.write_bytes(b" ")
+        self.leaf.write_bytes(b"private")
+        body = "private" + c.PROJECT_SEPARATOR + "private"
+        result = self.prompt([self.message(body)], "--reject-global-copy")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(b"child/AGENTS.md", result.stdout)
+        self.assertNotIn(b"private", result.stdout)
+
+    def test_global_copy_requires_full_match(self):
+        self.top.write_bytes(b"ROOT more")
+        body = "ROOT" + c.PROJECT_SEPARATOR + "ROOT"
+        result = self.prompt([self.message(body)], "--reject-global-copy", "--budget", "4", "--json")
+        self.assertEqual(json.loads(result.stdout)[0]["prompt"]["global_copies"], [])
+        mismatch = self.prompt([self.message(body)], "--reject-global-copy", "--json")
+        self.assertNotIn("global_copies", json.loads(mismatch.stdout)[0]["prompt"])
+
+    def test_no_global_block(self):
+        self.leaf.unlink()
+        result = self.prompt([self.message("ROOT")], "--reject-global-copy", "--json")
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(json.loads(result.stdout)[0]["prompt"]["global_copies"], [])
+        self.assertEqual(self.cli("--reject-global-copy").returncode, 2)
+
     def test_middle_edit_with_visible_marker(self):
         body = "ROOT\n\nprivate\r\n" + self.mark.decode() + "\nTAIL"
         result = self.prompt([self.message(body)], "--json", "--only-required", "--require", "ship")
